@@ -1,0 +1,92 @@
+"""Local-only touch regression. Host API is simulated, not an official SDK."""
+import os
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+root=Path.cwd()
+probe="""window.readState=()=>({detail,phase,done,total:cells.length,mute,waiting,flash,S,X,Y,filled:cells.filter(b=>b.preview).length})"""
+mock="""window.calls=window.readyCalls=window.vibes=0
+window.dy={onLifecycleChange:f=>{window.life=f;f({type:'init',scene:'feed',visible:true})},
+watchSafeArea:f=>f({safeArea:{left:12,top:54,right:innerWidth-10,bottom:innerHeight-60},avoidAreas:[{left:innerWidth-55,right:innerWidth,top:270,bottom:550}]}),
+deferFeedReady:()=>()=>readyCalls++,enterDetail:()=>{calls++;return Promise.resolve({ok:true})},vibrateShort:()=>vibes++}"""
+with sync_playwright() as pw:
+ b=pw.chromium.launch(executable_path=os.environ.get('CHROME'))
+ print('Chromium',b.version,flush=True)
+ for w,h,dpr in [(360,640,1),(390,844,2)]:
+  for host in (False,True):
+   p=b.new_page(viewport=dict(width=w,height=h),has_touch=True,is_mobile=True,device_scale_factor=dpr)
+   err=[]
+   p.on('pageerror',lambda e:err.append(str(e)))
+   p.add_init_script("""window.tracks=[];window.played=[];let A=Audio;window.Audio=function(url){let a=new A(url);const id=tracks.length;tracks.push(a);a.onplaying=()=>played.push(id);return a}""")
+   if host:
+    def serve(r):
+     name=r.request.url.split('http://localhost/')[1]
+     if name.endswith('bridge-sdk.js'):r.fulfill(body=mock,content_type='application/javascript')
+     elif name=='main.js':r.fulfill(body=(root/'mobile'/name).read_text()+'\n'+probe,content_type='application/javascript')
+     else:r.fulfill(path=root/'mobile'/name)
+    p.route('**/*',serve)
+    p.goto('http://localhost/index.html')
+   else:
+    p.context.set_offline(True)
+    p.goto((root/'strawberry.html').as_uri())
+    p.evaluate('()=>{'+probe+'}')
+   ev=p.evaluate
+   wait=p.wait_for_timeout
+   wait(320)
+   print(w,h,'mock' if host else 'file',err,flush=True)
+   assert not err
+   def state():return ev('readState()')
+   def shot(s):
+    if os.environ.get('SHOTS'):p.screenshot(path=str(Path(os.environ['SHOTS'])/f'{w}-{int(host)}-{s}.png'),scale='css')
+   session=p.context.new_cdp_session(p)
+   def point(x,y):
+    a=state()
+    return a['X']+a['S']*x,a['Y']+a['S']*y
+   def tap(x,y):
+    p.touchscreen.tap(*point(x,y));wait(100)
+   def swipe(points):
+    a=state()
+    for i,(x,y) in enumerate(points):
+     session.send('Input.dispatchTouchEvent',dict(type='touchMove' if i else 'touchStart',touchPoints=[dict(x=a['X']+a['S']*x,y=a['Y']+a['S']*y)]))
+    session.send('Input.dispatchTouchEvent',dict(type='touchEnd',touchPoints=[]));wait(120)
+   shot('feed')
+   swipe([(380,1060),(380,830),(380,430)])
+   swipe([(340,470),(340,560),(340,710)])
+   assert not state()['detail'] and not state()['done'] and ev("getComputedStyle(game).touchAction==='pan-y'")
+   tap(450,710)
+   assert state()['flash']>0 and not ev('played.length')
+   tap(370,1050)
+   if host:
+    tap(370,1050);swipe([(100,500),(520,500)])
+    assert ev('calls===1&&readyCalls===1&&!played.length') and not state()['detail']
+    ev("life({type:'scene',scene:'detail',visible:true})");wait(180)
+   assert state()['detail'] and ev("game.style.touchAction==='none'")
+   shot('start')
+   if not host:
+    tap(606,61);assert state()['mute']
+    tap(360,550);assert state()['done']>0 and not ev('played.length')
+    tap(606,61);assert not state()['mute']
+   swipe([(80,530),(610,530)])
+   n=state()['done'];assert n>10
+   shot('progress')
+   if host:
+    assert ev('vibes>0')
+    ev("life({type:'scene',scene:'feed',visible:true})");wait(130)
+    assert ev("game.style.touchAction==='pan-y'&&tracks.every(a=>a.paused)")
+    ev("life({type:'scene',scene:'detail',visible:true})");wait(140)
+    assert state()['done']==n
+   points=[]
+   for j in range(9):
+    points.extend([(x,280+70*j) for x in ([70,650] if j%2==0 else [650,70])])
+   swipe(points)
+   a=state();print('filled',a['done'],a['total'],flush=True)
+   assert a['phase']=='iron' and a['done']==a['total']
+   shot('iron');tap(360,1060)
+   p.wait_for_function("readState().phase==='film'",timeout=8000)
+   shot('film');tap(360,1060)
+   p.wait_for_function("readState().phase==='won'",timeout=8000)
+   shot('win');assert ev('[0,1,2].every(i=>played.includes(i)&&tracks[i].duration>0)')
+   tap(360,1060);assert state()['done']==0 and state()['phase']=='fill'
+   tap(360,530);assert state()['done']>0
+   assert not err,err
+   print('PASS',flush=True);p.close()
+ b.close()
